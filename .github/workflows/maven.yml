@@ -1,1 +1,79 @@
+name: CI — Maven build and SSH deploy
 
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    outputs:
+      artifact-path: ${{ steps.vars.outputs.artifact }}
+    steps:
+    - name: Checkout
+      uses: actions/checkout@v4
+
+    - name: Set up JDK 17
+      uses: actions/setup-java@v4
+      with:
+        distribution: temurin
+        java-version: '17'
+
+    - name: Cache Maven local repository
+      uses: actions/cache@v4
+      with:
+        path: ~/.m2/repository
+        key: ${{ runner.os }}-m2-${{ hashFiles('**/pom.xml') }}
+        restore-keys: |
+          ${{ runner.os }}-m2-
+
+    - name: Build with Maven
+      run: mvn -B -ntp package
+
+    - name: Set artifact path output
+      id: vars
+      run: echo "::set-output name=artifact::target/$(ls target | grep -E '\.jar$|\.war$' | head -n1)"
+      # output 'artifact-path' is available to subsequent jobs
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+    - name: Checkout (for reference)
+      uses: actions/checkout@v4
+
+    - name: Start ssh-agent and add private key
+      uses: webfactory/ssh-agent@v0.8.1
+      with:
+        ssh-private-key: ${{ secrets.SSH_PRIVATE_KEY }}
+
+    - name: Ensure known_hosts contains the host key
+      run: |
+        mkdir -p ~/.ssh
+        # If you stored SSH_KNOWN_HOSTS as a secret, use it:
+        if [ -n "${{ secrets.SSH_KNOWN_HOSTS }}" ]; then
+          echo "${{ secrets.SSH_KNOWN_HOSTS }}" >> ~/.ssh/known_hosts
+        else
+          # Fallback: scan the host (less secure) — consider pre-populating SSH_KNOWN_HOSTS
+          ssh-keyscan -p "${{ secrets.SSH_PORT }}" -H "${{ secrets.SSH_HOST }}" >> ~/.ssh/known_hosts
+        fi
+      shell: bash
+
+    - name: Copy artifact to remote server
+      run: |
+        ARTIFACT=$(ls target | grep -E '\.jar$|\.war$' | head -n1)
+        scp -P "${{ secrets.SSH_PORT }}" target/"$ARTIFACT" "${{ secrets.SSH_USER }}"@"${{ secrets.SSH_HOST }}":/opt/apps/"$ARTIFACT"
+      shell: bash
+
+    - name: Run remote deployment commands
+      run: |
+        ssh -p "${{ secrets.SSH_PORT }}" "${{ secrets.SSH_USER }}"@"${{ secrets.SSH_HOST }}" <<'EOF'
+        set -e
+        # Example: move file into place and restart a service — customize to your needs
+        sudo mv /opt/apps/*.jar /opt/myapp/app.jar
+        sudo systemctl restart myapp.service
+        EOF
+      shell: bash
